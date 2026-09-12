@@ -1,0 +1,211 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Armature · Robot Arm Simulator</title>
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,300;9..144,600&family=IBM+Plex+Mono:wght@400;500&family=Inter:wght@400;500&display=swap" rel="stylesheet">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<style>
+body{margin:0;background:#0e0d0b;font-family:Inter,sans-serif;color:#ece5d3;display:flex;flex-direction:column;align-items:center;min-height:100vh}
+h1{font-family:Fraunces,serif;font-weight:600;font-size:22px;margin:18px 0 2px;letter-spacing:.05em}
+h1 em{font-style:normal;font-weight:300;color:#d99a4e}
+.sub{font-family:'IBM Plex Mono',monospace;font-size:11px;color:#988e78;margin-bottom:10px}
+#wrap{display:flex;gap:14px;align-items:flex-start}
+#frame{border:1px solid #2b2721;border-radius:10px;padding:10px;background:#14120e;box-shadow:0 12px 50px rgba(0,0,0,.6)}
+#panel{width:230px;border:1px solid #2b2721;border-radius:10px;padding:14px 16px;background:#14120e;font-family:'IBM Plex Mono',monospace;font-size:11px}
+#panel h2{font-family:Fraunces,serif;font-size:15px;font-weight:600;margin:0 0 4px;color:#ece5d3}
+.mrow{margin:9px 0}
+.mrow label{display:flex;justify-content:space-between;color:#988e78;margin-bottom:3px}
+.mrow label b{color:#ece5d3;font-weight:500}
+input[type=range]{width:100%;accent-color:#d99a4e;background:transparent}
+button{font-family:'IBM Plex Mono',monospace;font-size:11px;background:#1d1a14;color:#ece5d3;border:1px solid #3a352b;border-radius:5px;padding:6px 10px;cursor:pointer;width:100%;margin-top:6px}
+button.on{background:#d99a4e;color:#14120e;border-color:#d99a4e}
+.note{color:#6d6656;font-size:10px;line-height:1.5;margin-top:10px}
+.stat{color:#c9bfa6;margin-top:8px;line-height:1.6}
+</style></head><body>
+<h1>Arma<em>ture</em></h1><div class="sub">four-axis articulated arm · CCD inverse kinematics · conveyor sort task</div>
+<div id="wrap"><div id="frame"><canvas id="c" width="760" height="560"></canvas></div>
+<div id="panel"><h2>Teach Pendant</h2>
+<div class="mrow"><label>BASE <b id="v0">0°</b></label><input type="range" id="j0" min="-170" max="170" value="0"></div>
+<div class="mrow"><label>SHOULDER <b id="v1">20°</b></label><input type="range" id="j1" min="-80" max="120" value="20"></div>
+<div class="mrow"><label>ELBOW <b id="v2">-40°</b></label><input type="range" id="j2" min="-140" max="140" value="-40"></div>
+<div class="mrow"><label>WRIST <b id="v3">10°</b></label><input type="range" id="j3" min="-120" max="120" value="10"></div>
+<div class="mrow"><label>GRIPPER <b id="vg">open</b></label><input type="range" id="jg" min="0" max="1" step="1" value="0"></div>
+<button id="bmode">MODE: MANUAL</button>
+<button id="bsort">START SORT TASK</button>
+<div class="stat" id="stat">sorted 0 · misplaced 0</div>
+<div class="note">Manual: drive each joint. Sort: blocks ride the conveyor; the arm picks each and places it in the matching bin, matching the slot rotation. Drag to orbit.</div>
+</div></div>
+<script>
+const canvas=document.getElementById('c');
+const renderer=new THREE.WebGLRenderer({canvas,antialias:true});
+renderer.setSize(760,560);renderer.shadowMap.enabled=true;
+const scene=new THREE.Scene();scene.background=new THREE.Color(0x171512);
+scene.fog=new THREE.Fog(0x171512,18,42);
+const camera=new THREE.PerspectiveCamera(45,760/560,.1,100);
+let camA=.7,camR=15,camH=8;
+function setCam(){camera.position.set(Math.cos(camA)*camR,camH,Math.sin(camA)*camR);camera.lookAt(0,2.2,0);}
+setCam();
+scene.add(new THREE.AmbientLight(0xffffff,.5));
+const key=new THREE.DirectionalLight(0xfff2dd,.95);key.position.set(6,12,5);key.castShadow=true;
+key.shadow.mapSize.set(1024,1024);key.shadow.camera.left=-14;key.shadow.camera.right=14;key.shadow.camera.top=14;key.shadow.camera.bottom=-14;scene.add(key);
+const rim=new THREE.DirectionalLight(0xd99a4e,.3);rim.position.set(-8,6,-6);scene.add(rim);
+// floor
+const floor=new THREE.Mesh(new THREE.CylinderGeometry(16,16,.4,48),new THREE.MeshStandardMaterial({color:0x241f19,roughness:.95}));
+floor.position.y=-.2;floor.receiveShadow=true;scene.add(floor);
+const grid=new THREE.GridHelper(30,30,0x3a352b,0x2b2721);grid.position.y=.01;scene.add(grid);
+// arm materials
+const M1=new THREE.MeshStandardMaterial({color:0xd99a4e,roughness:.5,metalness:.35});
+const M2=new THREE.MeshStandardMaterial({color:0x8a8072,roughness:.6,metalness:.5});
+const MD=new THREE.MeshStandardMaterial({color:0x35301f,roughness:.7,metalness:.3});
+// arm chain: base yaw G0 -> shoulder G1 (L1) -> elbow G2 (L2) -> wrist G3 (L3) -> gripper
+const L1=3.2,L2=2.6,L3=1.5;
+const G0=new THREE.Group();G0.position.y=.9;scene.add(G0);
+const ped=new THREE.Mesh(new THREE.CylinderGeometry(1.1,1.4,.9,24),MD);ped.position.y=-.45;ped.castShadow=true;G0.add(ped);
+const base=new THREE.Mesh(new THREE.CylinderGeometry(.75,.85,.6,24),M1);base.position.y=.3;base.castShadow=true;G0.add(base);
+const G1=new THREE.Group();G1.position.y=.6;G0.add(G1);
+const sh=new THREE.Mesh(new THREE.SphereGeometry(.55,20,16),M2);sh.castShadow=true;G1.add(sh);
+const a1=new THREE.Mesh(new THREE.BoxGeometry(.55,L1,.7),M1);a1.position.y=L1/2;a1.castShadow=true;G1.add(a1);
+const G2=new THREE.Group();G2.position.y=L1;G1.add(G2);
+const el=new THREE.Mesh(new THREE.SphereGeometry(.45,20,16),M2);el.castShadow=true;G2.add(el);
+const a2=new THREE.Mesh(new THREE.BoxGeometry(.42,L2,.55),M1);a2.position.y=L2/2;a2.castShadow=true;G2.add(a2);
+const G3=new THREE.Group();G3.position.y=L2;G2.add(G3);
+const wr=new THREE.Mesh(new THREE.SphereGeometry(.35,18,14),M2);wr.castShadow=true;G3.add(wr);
+const a3=new THREE.Mesh(new THREE.BoxGeometry(.32,L3,.4),MD);a3.position.y=L3/2;a3.castShadow=true;G3.add(a3);
+const G4=new THREE.Group();G4.position.y=L3;G3.add(G4);
+// gripper: two fingers
+const palm=new THREE.Mesh(new THREE.BoxGeometry(.5,.3,.5),M2);palm.position.y=.1;palm.castShadow=true;G4.add(palm);
+const fL=new THREE.Mesh(new THREE.BoxGeometry(.12,.7,.3),M2);fL.castShadow=true;
+const fR=fL.clone();G4.add(fL);G4.add(fR);
+function setGrip(t){fL.position.set(-.18-.16*t,.5,0);fR.position.set(.18+.16*t,.5,0);}
+setGrip(0);
+const J=[0,20*Math.PI/180,-40*Math.PI/180,10*Math.PI/180];
+function applyJ(){G0.rotation.y=J[0];G1.rotation.z=J[1];G2.rotation.z=J[2];G3.rotation.z=J[3];}
+applyJ();
+// tip world position
+const _v=new THREE.Vector3();
+function tip(){G4.updateWorldMatrix(true,false);return _v.set(0,.6,0).applyMatrix4(G4.matrixWorld).clone();}
+// CCD IK toward target
+function ik(target,iters){
+ for(let k=0;k<iters;k++){
+  // base yaw: face target
+  const want=Math.atan2(-target.z,target.x); // G0 yaw such that arm plane contains target
+  let dy=want-J[0];while(dy>Math.PI)dy-=2*Math.PI;while(dy<-Math.PI)dy+=2*Math.PI;
+  J[0]+=dy*.5;
+  applyJ();
+  // pitch joints, base of each in world
+  [[G3,3],[G2,2],[G1,1]].forEach(([g,idx])=>{
+   const gp=new THREE.Vector3();g.getWorldPosition(gp);
+   const t=tip(),a=t.clone().sub(gp),b=target.clone().sub(gp);
+   // project into arm plane (rotate by -yaw around Y)
+   const yaw=J[0];
+   const rot=v=>{const c=Math.cos(-yaw),s=Math.sin(-yaw);return new THREE.Vector3(v.x*c+v.z*s,v.y,-v.x*s+v.z*c);};
+   const a2=rot(a),b2=rot(b);
+   const aa=Math.atan2(a2.x,a2.y),bb=Math.atan2(b2.x,b2.y);
+   let d=bb-aa;while(d>Math.PI)d-=2*Math.PI;while(d<-Math.PI)d+=2*Math.PI;
+   J[idx]+=d*.6;
+   J[idx]=Math.max(-2.4,Math.min(2.4,J[idx]));
+   applyJ();
+  });
+ }}
+// conveyor + bins
+const beltY=.55,beltZ=4.2,beltX0=-9,beltX1=9;
+const belt=new THREE.Mesh(new THREE.BoxGeometry(beltX1-beltX0,0.3,1.4),new THREE.MeshStandardMaterial({color:0x2e2a24,roughness:.9}));
+belt.position.set(0,beltY,beltZ);belt.castShadow=true;belt.receiveShadow=true;scene.add(belt);
+const stripes=[];for(let i=0;i<14;i++){const s=new THREE.Mesh(new THREE.BoxGeometry(.5,.02,1.42),new THREE.MeshStandardMaterial({color:0x4a4438}));s.position.set(beltX0+i*1.4,beltY+.16,beltZ);scene.add(s);stripes.push(s);}
+[beltX0-.4,beltX1+.4].forEach(x=>{const p=new THREE.Mesh(new THREE.CylinderGeometry(.3,.3,1.4,16),M2);p.rotation.x=Math.PI/2;p.position.set(x,beltY,beltZ);scene.add(p);});
+const BINCOL=[0xc95f4a,0x5f8ac9,0x7fb069];
+const bins=[],slots=[];
+BINCOL.forEach((c,i)=>{
+ const bx=-4+i*4,bz=-5.2;
+ const bin=new THREE.Mesh(new THREE.BoxGeometry(2.6,1.1,2.6),new THREE.MeshStandardMaterial({color:0x241f19,roughness:.9}));
+ bin.position.set(bx,.55,bz);bin.castShadow=true;bin.receiveShadow=true;scene.add(bin);
+ const lip=new THREE.Mesh(new THREE.BoxGeometry(2.7,.14,2.7),new THREE.MeshStandardMaterial({color:c,roughness:.6}));
+ lip.position.set(bx,1.15,bz);scene.add(lip);
+ bins.push({x:bx,z:bz,c});
+ // rotated placement slot: oriented tick mark inside bin
+ const slot=new THREE.Mesh(new THREE.BoxGeometry(1.1,.06,.5),new THREE.MeshStandardMaterial({color:c,emissive:c,emissiveIntensity:.25}));
+ const rot=(i-1)*.5;
+ slot.rotation.y=rot;slot.position.set(bx,1.18,bz);scene.add(slot);
+ slots.push({x:bx,z:bz,rot,c});});
+// blocks
+const blocks=[];let spawnT=0,sorted=0,misplaced=0;
+function spawnBlock(){const c=BINCOL[Math.random()*3|0];
+ const b=new THREE.Mesh(new THREE.BoxGeometry(.8,.8,.8),new THREE.MeshStandardMaterial({color:c,roughness:.55}));
+ b.castShadow=true;b.position.set(beltX0+1,beltY+.75,beltZ);b.rotation.y=(Math.random()-.5)*1.2;
+ scene.add(b);blocks.push({m:b,c,state:'ride',ry:b.rotation.y});}
+// task state machine
+let mode='manual',sorting=false;
+let task=null; // {block, phase, target}
+function setStat(){document.getElementById('stat').textContent='sorted '+sorted+' · misplaced '+misplaced;}
+// UI
+const sliders=[0,1,2,3].map(i=>document.getElementById('j'+i));
+sliders.forEach((s,i)=>s.addEventListener('input',()=>{if(mode==='manual'){J[i]=+s.value*Math.PI/180;applyJ();
+ document.getElementById('v'+i).textContent=s.value+'°';}}));
+document.getElementById('jg').addEventListener('input',e=>{if(mode==='manual')setGrip(+e.target.value);
+ document.getElementById('vg').textContent=+e.target.value?'closed':'open';});
+document.getElementById('bmode').addEventListener('click',e=>{
+ mode=mode==='manual'?'ik':'manual';
+ e.target.textContent='MODE: '+(mode==='manual'?'MANUAL':'IK DEMO');
+ e.target.classList.toggle('on',mode==='ik');});
+document.getElementById('bsort').addEventListener('click',e=>{
+ sorting=!sorting;e.target.textContent=sorting?'STOP SORT TASK':'START SORT TASK';
+ e.target.classList.toggle('on',sorting);if(!sorting)task=null;});
+// orbit drag
+let drag=false,lx=0;
+canvas.addEventListener('mousedown',e=>{drag=true;lx=e.clientX;});
+addEventListener('mouseup',()=>drag=false);
+addEventListener('mousemove',e=>{if(drag){camA+=(e.clientX-lx)*.008;lx=e.clientX;setCam();}});
+const clock=new THREE.Clock();
+let ikT=0,frame=0;
+function step(dt){frame++;
+ stripes.forEach(s=>{if(sorting){s.position.x+=dt*2;if(s.position.x>beltX1)s.position.x=beltX0;}});
+ if(sorting){spawnT-=dt;
+  const near=blocks.some(b=>b.state==='ride'&&b.m.position.x<beltX0+2.5);
+  if(spawnT<=0&&!near&&blocks.filter(b=>b.state==='ride').length<4){spawnBlock();spawnT=1.6;}
+ }
+ blocks.forEach(b=>{
+  if(b.state==='ride'){b.m.position.x+=dt*2;
+   if(b.m.position.x>beltX1-.6){b.state='misplaced';b.m.position.y=.4;b.m.position.z=beltZ+2;misplaced++;setStat();}}});
+ // task brain
+ if(sorting&&!task){
+  const cand=blocks.find(b=>b.state==='ride'&&b.m.position.x>-2.5&&b.m.position.x<2.5);
+  if(cand){task={block:cand,phase:'approach'};cand.state='held';mode='auto';}}
+ if(task){
+  const b=task.block;
+  const over=new THREE.Vector3(b.m.position.x,2.6,b.m.position.z);
+  const at=new THREE.Vector3(b.m.position.x,1.6,b.m.position.z);
+  const bi=BINCOL.indexOf(b.c),slot=slots[bi];
+  const slotOver=new THREE.Vector3(slot.x,3.4,slot.z);
+  const slotAt=new THREE.Vector3(slot.x,2.2,slot.z);
+  const phases={approach:over,descend:at,lift:over,carry:slotOver,place:slotAt,home:new THREE.Vector3(0,4.5,2)};
+  const tgt=phases[task.phase];
+  ik(tgt,6);
+  const err=tip().distanceTo(tgt);
+  if(err<.25){
+   if(task.phase==='approach')task.phase='descend';
+   else if(task.phase==='descend'){setGrip(1);task.phase='lift';}
+   else if(task.phase==='lift')task.phase='carry';
+   else if(task.phase==='carry')task.phase='place';
+   else if(task.phase==='place'){
+    setGrip(0);b.state='sorted';
+    b.m.position.set(slot.x,1.7,slot.z);
+    b.m.rotation.y=slot.rot; // match rotated slot
+    sorted++;setStat();task.phase='home';}
+   else if(task.phase==='home'){task=null;mode=sorting?'auto':mode;}
+  }
+  // block follows gripper while held
+  if(['lift','carry'].includes(task.phase)||(task.phase==='descend'&&err<.3)){
+   const t2=tip();b.m.position.set(t2.x,t2.y-.35,t2.z);}
+  if(task&&task.phase==='place'){const t2=tip();b.m.position.set(t2.x,t2.y-.35,t2.z);}
+ }
+ if(mode==='ik'&&!task){ikT+=dt;ik(new THREE.Vector3(Math.cos(ikT*.7)*4.5,3.4+Math.sin(ikT*1.3)*1.6,2.5+Math.sin(ikT*.5)*2),4);}
+ // sync sliders when auto
+ if(mode!=='manual'){sliders.forEach((s,i)=>{s.value=Math.round(J[i]*180/Math.PI);
+  document.getElementById('v'+i).textContent=s.value+'°';});}
+}
+function loop(){requestAnimationFrame(loop);const dt=Math.min(clock.getDelta(),.05);step(dt);renderer.render(scene,camera);}
+loop();
+if(location.search.includes('qa=1')){
+ sorting=true;document.getElementById('bsort').textContent='STOP SORT TASK';
+ spawnBlock();blocks[0].m.position.x=-1;spawnBlock();blocks[1].m.position.x=-6;
+ for(let i=0;i<140;i++)step(1/60);
+ renderer.render(scene,camera);}
+</script></body></html>
